@@ -91,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = [] if SHARED_STATE else ["SESSION_STATE.md"]
     if (ROOT / "docs/progress").is_dir():
         paths.append("docs/progress")
+    paths += wake_sync.hibernate_paths(ROOT)  # e.g. a live DB that travels in git (.wake.hooks.json)
     for p in args.also:
         if (ROOT / p).exists():
             paths.append(p)
@@ -116,11 +117,25 @@ def main(argv: list[str] | None = None) -> int:
                 con.close()
             except sqlite3.Error as e:
                 print(f"WARNING: WAL checkpoint failed for {p}: {e}")
+    rc, on_github = 0, False
     try:
-        rc = _commit_and_push(paths, changed_before, note, args.no_push) if paths else 0
+        if paths:
+            rc, on_github = _commit_and_push(paths, changed_before, note, args.no_push)
     finally:
-        for l in wake_sync.resume(ROOT, resume_cmds):
-            print(f"hibernate: {l}")
+        # Once the snapshot is on GitHub the after_hibernate hooks hand the data to the next
+        # machine (e.g. release the one-writer hold) - then nothing here may write it again,
+        # so stopped services stay stopped.
+        released = on_github and bool(wake_sync._hooks(ROOT).get("after_hibernate"))
+        if released:
+            for l in wake_sync.run_hooks(ROOT, "after_hibernate"):
+                print(f"hibernate: {l}")
+            if resume_cmds:
+                print("hibernate: services left stopped (data handed off); wake.py here restarts them")
+        else:
+            if dbs and not on_github:
+                print("hibernate: DB snapshot NOT on GitHub - the ledger stays held by this machine")
+            for l in wake_sync.resume(ROOT, resume_cmds):
+                print(f"hibernate: {l}")
     if wake_sync.write_machine_status(ROOT, "hibernate"):
         cs = wake_sync.code_status(ROOT)
         if cs["uncommitted"] or cs["unpushed"]:
@@ -129,7 +144,13 @@ def main(argv: list[str] | None = None) -> int:
     return rc
 
 
-def _commit_and_push(paths: list[str], changed_before: bool, note: str, no_push: bool) -> int:
+def _unpushed() -> int:
+    r = git("rev-list", "--count", "@{u}..HEAD")
+    return int(r.stdout.strip() or 0) if r.returncode == 0 else 1
+
+
+def _commit_and_push(paths: list[str], changed_before: bool, note: str, no_push: bool) -> tuple[int, bool]:
+    """Returns (rc, everything committed here is on GitHub)."""
     git("add", "--", *paths)
     staged = [l for l in git("diff", "--cached", "--name-only").stdout.splitlines() if l.strip()]
     if staged == ["SESSION_STATE.md"] and not changed_before:
@@ -139,13 +160,17 @@ def _commit_and_push(paths: list[str], changed_before: bool, note: str, no_push:
         staged = []
     if not staged:
         print("hibernate: nothing to commit (state unchanged since last save)")
-        return 0
+        return 0, not no_push and _unpushed() == 0
 
     git("commit", "-q", "-m", f"hibernate: {note}", check=True)
     print(f"hibernate: committed {len(staged)} file(s): {', '.join(staged)}")
+    pushed = False
     if not no_push:
         r = git("push")
+        if r.returncode != 0 and git("pull", "--rebase", "-q").returncode == 0:
+            r = git("push")  # the other machine pushed code meanwhile; replayed on top
         if r.returncode == 0:
+            pushed = True
             print("hibernate: pushed")
         else:
             print("WARNING: push failed - run 'git pull --rebase && git push' manually.\n" + r.stderr.strip())
@@ -157,7 +182,7 @@ def _commit_and_push(paths: list[str], changed_before: bool, note: str, no_push:
                            capture_output=True, timeout=10)
         except Exception:
             pass
-    return 0
+    return 0, pushed
 
 
 if __name__ == "__main__":

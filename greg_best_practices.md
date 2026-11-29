@@ -50,6 +50,19 @@ a time still applies). The OneDrive rule is for bulk and live data: big media,
 document collections, caches, anything machines write concurrently. Don't "fix" a
 repo that deliberately tracks its small data (e.g. FlightTrainer's logbook.db).
 
+**A live SQLite database NEVER sits in a cloud folder** - not even "one writer at a
+time": OneDrive cannot see that the file is open, syncs `-wal`/`-shm` separately and
+makes `name-HOSTNAME.db` conflict copies (or silently corrupts it). Keep it in the
+checkout and carry it in git with a **one-writer hold** (amex is the reference):
+- `.wake.hooks.json`: `"hibernate_paths": ["<db>"]` (hibernate.py checkpoints + commits
+  + pushes it), `"after_wake": [<take the hold if free>]`, `"after_hibernate": [<release>]`.
+  wake.py runs `after_wake` only after a successful pull; hibernate.py runs
+  `after_hibernate` only once the snapshot is on GitHub, and then leaves quiesced
+  servers stopped.
+- The hold is a tiny JSON note in the cloud folder (`.machines/<repo>_hold.json`, or
+  amex's `ledger_hold.json`): `{host, since}`. Without it the app opens the DB read-only
+  and refuses servers/background writers; an explicit `take` overrides.
+
 OneDrive locations: Mac `~/Library/CloudStorage/OneDrive-Personal/`, Windows `%OneDrive%`.
 
 ## 3. The greg.md convention
@@ -120,7 +133,8 @@ ahead, "it worked on the other machine".
 2. **One config value for the data folder.** Resolution order:
    `$<REPO>_DATA_DIR` -> the checkout itself if it sits inside a cloud folder (old
    layout keeps working during transition) -> the usual OneDrive locations (look for a
-   marker file such as the DB) -> the checkout (dev clone). Expose it as a command
+   marker such as `Statements/` or `.machines/` - not the DB, which belongs in the
+   checkout) -> the checkout (dev clone). Expose it as a command
    (e.g. `data where`). Route every data path through it - including one-off scripts.
 3. **Shared state.** `.wake.hooks.json`: `data_dir_cmd`, `state_file:
    {data}/SESSION_STATE.md`, `machines_dir: {data}/.machines`; `quiesce` hooks for any
@@ -167,7 +181,8 @@ Worked example: private repo `codenotes666-blip/amex`, commit `188d4a5`
 | Windows CRLF -> ~all files "modified" on Mac | `* text=auto eol=lf` in `.gitattributes`; `wake_sync.classify` treats EOL-only as noise |
 | Files arrive before the commit that made them (half-synced tree) | `wake_sync.sync`: mixed reset to upstream, restore only files equal to a committed older version, keep unknown content, back up to `~/.wake-backups/` |
 | `.git` corrupted / conflict copies inside `.git` | code out of the cloud folder (section 5) |
-| SQLite DB written on two machines | one writer at a time; servers stopped during sync (`quiesce`); DB replaced only when upstream contains every local row |
+| SQLite DB written on two machines | live DB in the checkout, carried by git, one-writer hold (section 2); servers stopped during sync (`quiesce`); DB replaced only when upstream contains every local row |
+| Live SQLite DB inside the cloud folder (conflict copy `x-HOSTNAME.db`, `-shm` synced alone) | move it into the checkout (section 2 "never in a cloud folder"); rename the cloud copy `*.MOVED-...` so stale code fails loudly |
 | `name (1).ext`, `name-HOSTNAME.ext` copies | wake lists them; compare, keep one |
 | Cloud-only placeholders make git slow | keep code local; don't run whole-tree scans in the cloud folder |
 | venv inside the cloud folder breaks on the other OS | `~/.venvs/<repo>` per machine |

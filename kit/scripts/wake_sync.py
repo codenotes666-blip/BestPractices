@@ -252,6 +252,26 @@ def quiesce(root: Path) -> tuple[list[list[str]], list[str]]:
     return resume, log
 
 
+def run_hooks(root: Path, key: str) -> list[str]:
+    """Run the command list `key` from .wake.hooks.json ("after_wake", "after_hibernate");
+    returns their output lines. E.g. a repo whose live DB travels in git takes / releases
+    a one-writer hold here."""
+    out = []
+    for c in _hooks(root).get(key, []):
+        try:
+            r = subprocess.run(_cmd(root, c), cwd=root, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60)
+            out += [l for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+        except Exception as e:  # noqa: BLE001
+            out.append(f"{key} hook failed: {e}")
+    return out
+
+
+def hibernate_paths(root: Path) -> list[str]:
+    """Extra paths hibernate.py always commits (e.g. a live DB that travels in git)."""
+    return [p for p in _hooks(root).get("hibernate_paths", []) if (Path(root) / p).exists()]
+
+
 def resume(root: Path, cmds: list[list[str]]) -> list[str]:
     log = []
     for c in cmds:

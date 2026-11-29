@@ -107,17 +107,27 @@ def build(args: argparse.Namespace) -> list[str]:
         ahead, behind = (int(x) for x in counts.split()[:2])
         line = f"Sync     : {'fetched' if fetched else f'FETCH SKIPPED/TIMED OUT ({args.fetch_timeout}s) - counts may be stale'}; ahead {ahead} / behind {behind} vs {upstream}"
         sync_details: list[str] = []
+        synced = fetched and not behind
         if behind and not args.no_pull:
             if ahead == 0:
                 res = wake_sync.sync(ROOT, upstream)
                 line += f" -> {res.summary}"
                 sync_details = res.details
+                synced = res.summary.startswith("advanced")
             else:
                 line += " -> DIVERGED; not pulled (rebase/merge manually)"
         L.append(line)
         L.extend(f"           {d}" for d in sync_details)
     else:
+        synced = True
         L.append(f"Sync     : no upstream configured for {branch}")
+    # Repo hooks that need an up-to-date checkout (e.g. take the one-writer hold on a live DB).
+    if not args.no_pull:
+        if synced:
+            L.extend(wake_sync.run_hooks(ROOT, "after_wake"))
+        elif wake_sync._hooks(ROOT).get("after_wake"):
+            L.append("Hooks    : after_wake skipped - not synced with GitHub (fetch failed or diverged); "
+                     "re-run wake.py once it syncs")
 
     # ---- tree
     tree = wake_sync.classify(ROOT)
